@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""note - leave a note in any directory, kept out of the way in your config dir."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import select
+import shutil
+import sys
+import tempfile
+import termios
+import tty
+
+ESC = "\x1b"
+
+
+def config_dir() -> str:
+    override = os.environ.get("NOTE_CONFIG_DIR")
+    if override:
+        return override
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(
+        os.path.expanduser("~"), ".config"
+    )
+    return os.path.join(base, "note")
+
+
+def sanitize(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "  ")
+
+
+class Note:
+    def __init__(self, directory: str, text: str = "", cursor: int = 0):
+        self.directory = directory
+        self.text = text
+        self.cursor = cursor
+
+
+class Store:
+    """Each directory's note is a JSON file keyed by its real path."""
+
+    def __init__(self, base: str | None = None):
+        self.base = base or os.path.join(config_dir(), "notes")
+        os.makedirs(self.base, exist_ok=True)
+
+    def file_for(self, directory: str) -> str:
+        key = os.path.realpath(directory)
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+        return os.path.join(self.base, digest + ".json")
+
+    def load(self, directory: str) -> Note:
+        path = self.file_for(directory)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, json.JSONDecodeError):
+            return Note(os.path.realpath(directory), "", 0)
+        text = data.get("text")
+        if not isinstance(text, str):
+            text = ""
+        try:
+            cursor = int(data.get("cursor", len(text)))
+        except (TypeError, ValueError):
+            cursor = len(text)
+        cursor = max(0, min(cursor, len(text)))
+        return Note(os.path.realpath(directory), text, cursor)
+
+    def save(self, note: Note) -> None:
+        payload = {
+            "path": os.path.realpath(note.directory),
+            "text": note.text,
+            "cursor": note.cursor,
+        }
+        path = self.file_for(note.directory)
+        fd, tmp = tempfile.mkstemp(dir=self.base, prefix=".tmp-", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def delete(self, directory: str) -> bool:
+        try:
+            os.unlink(self.file_for(directory))
+            return True
+        except FileNotFoundError:
+            return False
+
+    def all(self) -> list[Note]:
+        notes: list[Note] = []
+        try:
+            names = os.listdir(self.base)
+        except FileNotFoundError:
+            return notes
+        for name in names:
+            if not name.endswith(".json") or name.startswith("."):
+                continue
+            try:
+                with open(os.path.join(self.base, name), encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except (OSError, json.JSONDecodeError):
+                continue
+            directory = data.get("path")
+            if not isinstance(directory, str):
+                continue
+            text = data.get("text")
+            notes.append(Note(directory, text if isinstance(text, str) else "", 0))
+        notes.sort(key=lambda n: n.directory)
+        return notes
+
+
+# --- text layout -----------------------------------------------------------
+# A "row" is a (start, end) slice of the text that fits on one visual line.
+# end is exclusive; for hard newlines the newline character itself is not in
+# the slice, so a cursor sitting on the newline renders at the end of its row.
+
+
+def layout(text: str, width: int) -> list[tuple[int, int]]:
+    width = max(1, width)
+    rows: list[tuple[int, int]] = []
+    start = 0
+    col = 0
+    for i, ch in enumerate(text):
+        if ch == "\n":
+            rows.append((start, i))
+            start = i + 1
+            col = 0
+        else:
+            if col >= width:
+                rows.append((start, i))
+                start = i
+                col = 0
+            col += 1
+    rows.append((start, len(text)))
+    return rows
+
+
+def locate(rows: list[tuple[int, int]], pos: int) -> tuple[int, int]:
+    index = 0
+    for i, (start, _end) in enumerate(rows):
+        if start <= pos:
+            index = i
+        else:
+            break
+    start, _end = rows[index]
+    return index, pos - start
+
+
+# --- editor ----------------------------------------------------------------
+
+
+def read_key(fd: int):
+    data = os.read(fd, 1)
+    if not data:
+        return None
+
+    if data == b"\x1b":
+        seq = data
+        while True:
+            ready, _, _ = select.select([fd], [], [], 0.03)
+            if not ready:
+                break
+            seq += os.read(fd, 1)
+            if seq[-1:] == b"~" or seq[-1:].isalpha():
+                break
+        return decode_escape(seq)
+
+    if data in (b"\x03", b"\x11"):
+        return ("key", "quit")
+    if data in (b"\x7f", b"\x08"):
+        return ("key", "backspace")
+    if data in (b"\r", b"\n"):
+        return ("key", "enter")
+    if data == b"\t":
+        return ("key", "tab")
+    if data == b"\x04":
+        return ("key", "ctrl-d")
+    if data[0] < 32:
+        return ("key", "ignore")
+
+    raw = data
+    lead = data[0]
+    needed = 1
+    if lead & 0xE0 == 0xC0:
+        needed = 2
+    elif lead & 0xF0 == 0xE0:
+        needed = 3
+    elif lead & 0xF8 == 0xF0:
+        needed = 4
+    while len(raw) < needed:
+        nxt = os.read(fd, 1)
+        if not nxt:
+            break
+        raw += nxt
+    try:
+        return ("char", raw.decode("utf-8"))
+    except UnicodeDecodeError:
+        return ("key", "ignore")
+
+
+def decode_escape(seq: bytes):
+    table = {
+        b"\x1b[A": "up",
+        b"\x1b[B": "down",
+        b"\x1b[C": "right",
+        b"\x1b[D": "left",
+        b"\x1b[H": "home",
+        b"\x1b[F": "end",
+        b"\x1b[1~": "home",
+        b"\x1b[7~": "home",
+        b"\x1b[4~": "end",
+        b"\x1b[8~": "end",
+        b"\x1b[3~": "delete",
+        b"\x1b[5~": "pageup",
+        b"\x1b[6~": "pagedown",
+        b"\x1bOA": "up",
+        b"\x1bOB": "down",
+        b"\x1bOC": "right",
+        b"\x1bOD": "left",
+        b"\x1bOH": "home",
+        b"\x1bOF": "end",
+    }
+    if seq == b"\x1b":
+        return ("key", "quit")
+    if seq in table:
+        return ("key", table[seq])
+    return ("key", "ignore")
+
+
+class Editor:
+    def __init__(self, note: Note, store: Store):
+        self.note = note
+        self.store = store
+        self.scroll = 0
+        self.goal = None
+
+    def run(self) -> None:
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        try:
+            tty.setraw(fd)
+            sys.stdout.write(ESC + "[?1049h")
+            sys.stdout.flush()
+            self.render()
+            while True:
+                key = read_key(fd)
+                if key is None:
+                    break
+                if self.handle(key) == "quit":
+                    break
+                self.store.save(self.note)
+                self.render()
+        finally:
+            self.store.save(self.note)
+            sys.stdout.write(ESC + "[?25h" + ESC + "[?1049l")
+            sys.stdout.flush()
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+    # --- actions -----------------------------------------------------------
+
+    def insert(self, s: str) -> None:
+        n = self.note
+        n.text = n.text[: n.cursor] + s + n.text[n.cursor :]
+        n.cursor += len(s)
+        self.goal = None
+
+    def backspace(self) -> None:
+        n = self.note
+        if n.cursor > 0:
+            n.text = n.text[: n.cursor - 1] + n.text[n.cursor :]
+            n.cursor -= 1
+        self.goal = None
+
+    def delete_forward(self) -> None:
+        n = self.note
+        if n.cursor < len(n.text):
+            n.text = n.text[: n.cursor] + n.text[n.cursor + 1 :]
+        self.goal = None
+
+    def left(self) -> None:
+        self.note.cursor = max(0, self.note.cursor - 1)
+        self.goal = None
+
+    def right(self) -> None:
+        self.note.cursor = min(len(self.note.text), self.note.cursor + 1)
+        self.goal = None
+
+    def home(self) -> None:
+        self.note.cursor = self.note.text.rfind("\n", 0, self.note.cursor) + 1
+        self.goal = None
+
+    def end(self) -> None:
+        i = self.note.text.find("\n", self.note.cursor)
+        self.note.cursor = len(self.note.text) if i < 0 else i
+        self.goal = None
+
+    def vertical(self, delta: int) -> None:
+        rows, _width, _lines, _height = self.dimensions()
+        crow, ccol = locate(rows, self.note.cursor)
+        if self.goal is None:
+            self.goal = ccol
+        target = max(0, min(len(rows) - 1, crow + delta))
+        start, end = rows[target]
+        self.note.cursor = start + min(self.goal, end - start)
+
+    def page(self, direction: int) -> None:
+        _rows, _width, _lines, height = self.dimensions()
+        self.vertical(direction * max(1, height - 1))
+
+    def handle(self, key) -> str | None:
+        kind, value = key
+        if kind == "quit":
+            return "quit"
+        if kind == "char":
+            self.insert(value)
+            return None
+        if value == "quit":
+            return "quit"
+        if value == "backspace":
+            self.backspace()
+        elif value == "delete":
+            self.delete_forward()
+        elif value == "enter":
+            self.insert("\n")
+        elif value == "tab":
+            self.insert("  ")
+        elif value == "left":
+            self.left()
+        elif value == "right":
+            self.right()
+        elif value == "up":
+            self.vertical(-1)
+        elif value == "down":
+            self.vertical(1)
+        elif value == "home":
+            self.home()
+        elif value == "end":
+            self.end()
+        elif value == "pageup":
+            self.page(-1)
+        elif value == "pagedown":
+            self.page(1)
+        elif value == "ctrl-d":
+            if not self.note.text:
+                return "quit"
+            self.delete_forward()
+        return None
+
+    # --- drawing -----------------------------------------------------------
+
+    def dimensions(self):
+        cols, lines = shutil.get_terminal_size((80, 24))
+        cols = max(10, cols)
+        lines = max(3, lines)
+        rows = layout(self.note.text, cols)
+        return rows, cols, lines, lines - 1
+
+    def render(self) -> None:
+        rows, width, lines, height = self.dimensions()
+        crow, ccol = locate(rows, self.note.cursor)
+
+        if crow < self.scroll:
+            self.scroll = crow
+        elif crow >= self.scroll + height:
+            self.scroll = crow - height + 1
+        max_scroll = max(0, len(rows) - height)
+        self.scroll = max(0, min(self.scroll, max_scroll))
+
+        out = [ESC + "[?25l"]
+        for r in range(height):
+            idx = self.scroll + r
+            line = ""
+            if idx < len(rows):
+                start, end = rows[idx]
+                line = self.note.text[start:end].replace("\t", " ")[:width]
+            out.append(f"{ESC}[{r + 1};1H{line}{ESC}[K")
+
+        status = f" note  {self.note.directory}  ·  ^Q quit "
+        status = status[:width].ljust(width)
+        out.append(f"{ESC}[{lines};1H{ESC}[7m{status}{ESC}[0m{ESC}[K")
+
+        cur_row = crow - self.scroll + 1
+        cur_col = min(ccol, width - 1) + 1
+        out.append(f"{ESC}[{cur_row};{cur_col}H{ESC}[?25h")
+        sys.stdout.write("".join(out))
+        sys.stdout.flush()
+
+
+# --- cli -------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="note",
+        description="Leave a note in any directory. Notes live in "
+        "~/.config/note and are keyed by directory.",
+    )
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "-r", "--read", action="store_true", help="print this directory's note"
+    )
+    modes.add_argument(
+        "-w",
+        "--write",
+        metavar="TEXT",
+        help="replace the note with TEXT ('-' reads stdin)",
+    )
+    modes.add_argument(
+        "-a",
+        "--append",
+        metavar="TEXT",
+        help="append TEXT to the note ('-' reads stdin)",
+    )
+    modes.add_argument(
+        "-d", "--delete", action="store_true", help="delete this directory's note"
+    )
+    modes.add_argument(
+        "-l", "--list", action="store_true", help="list directories that have notes"
+    )
+    modes.add_argument(
+        "--where", action="store_true", help="print this note's storage file"
+    )
+    parser.add_argument(
+        "-C", "--dir", metavar="DIR", help="target DIR instead of the current directory"
+    )
+    return parser
+
+
+def input_text(value: str) -> str:
+    return sys.stdin.read() if value == "-" else value
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    directory = os.path.realpath(args.dir or os.getcwd())
+    if not os.path.isdir(directory):
+        print(f"note: not a directory: {directory}", file=sys.stderr)
+        return 2
+
+    store = Store()
+
+    if args.list:
+        for note in store.all():
+            sys.stdout.write(note.directory + "\n")
+        return 0
+    if args.where:
+        print(store.file_for(directory))
+        return 0
+
+    note = store.load(directory)
+
+    if args.read:
+        text = note.text
+        if text and sys.stdout.isatty() and not text.endswith("\n"):
+            text += "\n"
+        sys.stdout.write(text)
+        return 0
+    if args.write is not None:
+        note.text = sanitize(input_text(args.write))
+        note.cursor = len(note.text)
+        store.save(note)
+        return 0
+    if args.append is not None:
+        note.text += sanitize(input_text(args.append))
+        note.cursor = len(note.text)
+        store.save(note)
+        return 0
+    if args.delete:
+        store.delete(directory)
+        return 0
+
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        print(
+            "note: stdin/stdout is not a terminal; use --read, --write, "
+            "--append or --delete",
+            file=sys.stderr,
+        )
+        return 2
+
+    Editor(note, store).run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
